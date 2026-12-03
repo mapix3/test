@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ${{ vars.BUILD_RUNNER || 'macos-latest' }}
+    runs-on: ${{ vars.BUILD_RUNNER || 'macos-15-intel' }}
     timeout-minutes: 360
 
     steps:
