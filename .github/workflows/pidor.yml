@@ -1,0 +1,113 @@
+name: pidor
+
+on:
+  push:
+    branches: [ standard ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: 'recursive'
+          fetch-depth: '0'
+
+      - name: Set active Xcode path
+        run: |
+          XCODE_VERSION=$(python3 -c 'import json; print(json.load(open("versions.json"))["xcode"])')
+          ls -d /Applications/Xcode*.app
+          DIR="/Applications/Xcode_${XCODE_VERSION}.app"
+          if [ ! -d "$DIR" ]; then
+            DIR=$(ls -d /Applications/Xcode_*.app | grep -E 'Xcode_[0-9.]+\.app$' | sort -V | tail -1)
+            echo "::warning::Xcode ${XCODE_VERSION} not found, using ${DIR}"
+          fi
+          sudo xcode-select -s "$DIR/Contents/Developer"
+          xcodebuild -version
+
+      - name: Create canonical source directory
+        run: |
+          set -x
+          sudo mkdir -p /Users/Shared
+          sudo chown "$(whoami)" /Users/Shared
+          cp -R "$GITHUB_WORKSPACE" /Users/Shared/telegram-ios
+
+      - name: Download Bazel
+        run: |
+          set -ex
+          cd /Users/Shared/telegram-ios
+          BAZEL_VERSION=$(python3 -c 'import json; print(json.load(open("versions.json"))["bazel"].split(":")[0])')
+          ARCH=$(uname -m)
+          mkdir -p build-input
+          curl -fL "https://github.com/bazelbuild/bazel/releases/download/${BAZEL_VERSION}/bazel-${BAZEL_VERSION}-darwin-${ARCH}" \
+            -o "build-input/bazel-${BAZEL_VERSION}-darwin-${ARCH}"
+          chmod +x "build-input/bazel-${BAZEL_VERSION}-darwin-${ARCH}"
+          echo "BAZEL_BIN=/Users/Shared/telegram-ios/build-input/bazel-${BAZEL_VERSION}-darwin-${ARCH}" >> "$GITHUB_ENV"
+
+      - name: Build the App
+        env:
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+        run: |
+          set -x
+          SOURCE_DIR=/Users/Shared/telegram-ios
+          BAZEL_USER_ROOT="/private/var/tmp/_bazel_containerhost"
+
+          cd "$SOURCE_DIR"
+
+          BUILD_NUMBER_OFFSET="$(cat build_number_offset)"
+          export APP_VERSION=$(python3 -c 'import json; print(json.load(open("versions.json"))["app"])')
+          export COMMIT_COUNT=$(git rev-list --count HEAD)
+          export BUILD_NUMBER="$((COMMIT_COUNT + BUILD_NUMBER_OFFSET))"
+
+          echo "BUILD_NUMBER=$BUILD_NUMBER" >> "$GITHUB_ENV"
+          echo "APP_VERSION=$APP_VERSION" >> "$GITHUB_ENV"
+
+          python3 - <<'PY'
+          import json, os
+          c = json.load(open("build-system/appstore-configuration.json"))
+          if os.environ.get("TELEGRAM_API_ID") and os.environ.get("TELEGRAM_API_HASH"):
+              c["api_id"] = os.environ["TELEGRAM_API_ID"]
+              c["api_hash"] = os.environ["TELEGRAM_API_HASH"]
+          json.dump(c, open("build-system/appstore-configuration.json", "w"), indent=1)
+          PY
+
+          python3 build-system/Make/ImportCertificates.py --path build-system/fake-codesigning/certs
+          python3 -u build-system/Make/Make.py \
+            --bazel="$BAZEL_BIN" \
+            --bazelUserRoot="$BAZEL_USER_ROOT" \
+            --overrideXcodeVersion \
+            build \
+            --configurationPath="build-system/appstore-configuration.json" \
+            --codesigningInformationPath=build-system/fake-codesigning \
+            --configuration=release_arm64 \
+            --buildNumber="$BUILD_NUMBER" || exit 1
+
+          OUTPUT_PATH="build/artifacts"
+          rm -rf "$OUTPUT_PATH"
+          mkdir -p "$OUTPUT_PATH"
+          for f in bazel-out/applebin_ios-ios_arm*-opt-ST-*/bin/Telegram/Telegram.ipa; do
+            cp "$f" "$OUTPUT_PATH/"
+          done
+
+          mkdir -p build/DSYMs
+          for f in bazel-out/applebin_ios-ios_arm*-opt-ST-*/bin/Telegram/*.dSYM; do
+            cp -R "$f" build/DSYMs/
+          done
+          zip -r "./$OUTPUT_PATH/Telegram.DSYMs.zip" build/DSYMs 1>/dev/null
+
+      - name: Create Release and Upload Artifacts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "build-${{ env.BUILD_NUMBER }}" \
+            /Users/Shared/telegram-ios/build/artifacts/Telegram.ipa \
+            /Users/Shared/telegram-ios/build/artifacts/Telegram.DSYMs.zip \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Telegram ${{ env.APP_VERSION }} (${{ env.BUILD_NUMBER }})" \
+            --notes "An unsigned build of Telegram for iOS ${{ env.APP_VERSION }} (${{ env.BUILD_NUMBER }})"
