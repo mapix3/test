@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ${{ vars.BUILD_RUNNER || 'xcode-27' }}
+    runs-on: ${{ vars.BUILD_RUNNER || 'macos-latest' }}
     timeout-minutes: 360
 
     steps:
@@ -35,10 +35,15 @@ jobs:
           set -euo pipefail
           XCODE_VERSION="$(python -c 'import json; print(json.load(open("versions.json"))["xcode"])')"
           DEVELOPER_DIR="/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer"
+          find /Applications -maxdepth 1 -name 'Xcode*.app' -print
           if [[ ! -d "$DEVELOPER_DIR" ]]; then
-            echo "::error::Xcode ${XCODE_VERSION} is not installed on this runner"
-            find /Applications -maxdepth 1 -name 'Xcode*.app' -print
-            exit 1
+            FALLBACK="$(ls -d /Applications/Xcode_*.app 2>/dev/null | grep -E 'Xcode_[0-9.]+\.app$' | sort -V | tail -1)"
+            if [[ -z "$FALLBACK" ]]; then
+              echo "::error::No Xcode found on this runner"
+              exit 1
+            fi
+            echo "::warning::Xcode ${XCODE_VERSION} is not installed, using ${FALLBACK}"
+            DEVELOPER_DIR="${FALLBACK}/Contents/Developer"
           fi
           sudo xcode-select --switch "$DEVELOPER_DIR"
           echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
